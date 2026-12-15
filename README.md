@@ -2,6 +2,7 @@
 
 <p align="center">
   <a href="https://arxiv.org/abs/2612.09038"><img src="https://img.shields.io/badge/arXiv-2612.09038-b31b1b?style=flat-square" alt="Paper"></a>
+  <a href="https://huggingface.co/zrone/A3RP-7B"><img src="https://img.shields.io/badge/🤗%20Model-A3RP--7B-ffcb05?style=flat-square" alt="A3RP-7B"></a>
   <a href="https://huggingface.co/zrone/A3RP-7B-Extended"><img src="https://img.shields.io/badge/🤗%20Model-A3RP--7B--Extended-ffcb05?style=flat-square" alt="A3RP-7B-Extended"></a>
   <a href="https://huggingface.co/datasets/zrone/A3RP"><img src="https://img.shields.io/badge/🤗%20Dataset-A³RP-ffcb05?style=flat-square" alt="Dataset"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-3f875d?style=flat-square" alt="MIT License"></a>
@@ -42,7 +43,7 @@ Both checkpoints use [Qwen2.5-VL-7B-Instruct](https://huggingface.co/Qwen/Qwen2.
 
 | Checkpoint | Real training diagrams |
 | --- | --- |
-| A3RP-7B | RxnScribe |
+| [zrone/A3RP-7B](https://huggingface.co/zrone/A3RP-7B) | RxnScribe |
 | [zrone/A3RP-7B-Extended](https://huggingface.co/zrone/A3RP-7B-Extended) | RxnScribe + RobustRDP |
 
 The [A³RP dataset on Hugging Face](https://huggingface.co/datasets/zrone/A3RP/tree/main) is organized by source and split.
@@ -63,7 +64,7 @@ Download the RxnScribe test split, run inference and score the predictions.
 ```bash
 python -m a3rp.download test
 split=data/rxnscribe/test
-python -m a3rp.predict --model zrone/A3RP-7B-Extended --images "$split/images" \
+python -m a3rp.predict --model zrone/A3RP-7B --images "$split/images" \
     --max-pixels 1000000 --max-new-tokens 1800 --temperature 0 --output raw.json
 python -m a3rp.convert --input raw.json --output predictions.json
 python -m a3rp.evaluate --annotations "$split/annotations.json" \
