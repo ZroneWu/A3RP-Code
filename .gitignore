@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+.venv/
+.env
+.DS_Store
+/data/
+/prepared/
+/outputs/
+/third_party/
+/raw.json
+/predictions.json
+/scores.json

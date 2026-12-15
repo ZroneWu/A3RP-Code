@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "protocol_id": "official-rxnscribe-ad6b1c7",
+  "repository": "https://github.com/thomas0809/RxnScribe.git",
+  "revision": "ad6b1c75d40e563e68deca0491918885948d69c7",
+  "license": "MIT",
+  "files": {
+    "data.py": {
+      "source_path": "rxnscribe/data.py",
+      "bytes": 14278,
+      "sha256": "7c4df164dc3482af8decb4d6772fc2c94888d1dd924cef0b0240ca6b2f4b3f6c"
+    },
+    "evaluate.py": {
+      "source_path": "rxnscribe/evaluate.py",
+      "bytes": 5895,
+      "sha256": "b41f30742a6ac4ecebf9deee93b5f13082074c4057a3e056637c00dbfb6b0fa8"
+    },
+    "LICENSE": {
+      "source_path": "LICENSE",
+      "bytes": 1067,
+      "sha256": "375eaec98f05a61a53f06e69f88474ffcfccebad1c0b2a1446fa554b17565469"
+    }
+  },
+  "bbox_is_empty_semantics": "abs(width) <= 0.01 OR abs(height) <= 0.01",
+  "adaptations": []
+}

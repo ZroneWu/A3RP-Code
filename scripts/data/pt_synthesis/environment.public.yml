@@ -1,0 +1,15 @@
+name: a3rp-pt-public
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11.9
+  - pip=25.2
+  - pip:
+      - SmilesPE==0.0.3
+      - epam.indigo==1.30.0
+      - numpy==1.26.4
+      - opencv-python-headless==4.11.0.86
+      - pandas==2.2.3
+      - Pillow==11.2.1
+      - rdkit==2025.3.3
+      - tqdm==4.67.1

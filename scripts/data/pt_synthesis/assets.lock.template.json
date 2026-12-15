@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "assets": [
+    {
+      "id": "pubchem_train_1m",
+      "kind": "file",
+      "path": "pubchem/train_1m.csv",
+      "bytes": "REPLACE_WITH_OBSERVED_BYTES",
+      "sha256": "REPLACE_WITH_SHA256",
+      "source_reference": "REPLACE_WITH_OWNER_VERIFIED_SOURCE",
+      "license_reference": "REPLACE_WITH_OWNER_VERIFIED_LICENSE"
+    },
+    {
+      "id": "reaction_conditions",
+      "kind": "file",
+      "path": "conditions.txt",
+      "bytes": "REPLACE_WITH_OBSERVED_BYTES",
+      "sha256": "REPLACE_WITH_SHA256",
+      "source_reference": "REPLACE_WITH_OWNER_VERIFIED_SOURCE",
+      "license_reference": "REPLACE_WITH_OWNER_VERIFIED_LICENSE"
+    },
+    {
+      "id": "inorganic_formulae",
+      "kind": "file",
+      "path": "inorganic.html",
+      "bytes": "REPLACE_WITH_OBSERVED_BYTES",
+      "sha256": "REPLACE_WITH_SHA256",
+      "source_reference": "REPLACE_WITH_OWNER_VERIFIED_SOURCE",
+      "license_reference": "REPLACE_WITH_OWNER_VERIFIED_LICENSE"
+    },
+    {
+      "id": "fonts",
+      "kind": "directory",
+      "path": "ttf-ms-win10-1",
+      "bytes": "REPLACE_WITH_OBSERVED_BYTES",
+      "files": "REPLACE_WITH_OBSERVED_FILE_COUNT",
+      "sha256": "REPLACE_WITH_TREE_SHA256",
+      "tree_hash_algorithm": "relative-path-nul-content-bytes-nul",
+      "required_members": ["arial.ttf"],
+      "source_reference": "REPLACE_WITH_OWNER_VERIFIED_SOURCE",
+      "license_reference": "REPLACE_WITH_OWNER_VERIFIED_LICENSE"
+    }
+  ],
+  "runtime": {
+    "python": "REPLACE_WITH_PYTHON_VERSION",
+    "packages": {
+      "SmilesPE": "REPLACE_WITH_VERSION",
+      "epam.indigo": "REPLACE_WITH_VERSION",
+      "numpy": "REPLACE_WITH_VERSION",
+      "opencv-python": "REPLACE_WITH_VERSION",
+      "pandas": "REPLACE_WITH_VERSION",
+      "Pillow": "REPLACE_WITH_VERSION",
+      "rdkit": "REPLACE_WITH_VERSION",
+      "tqdm": "REPLACE_WITH_VERSION"
+    }
+  },
+  "boundary": "This template intentionally contains no guessed third-party URL, license, version, or digest. Copy it outside the repository and replace every placeholder from an owner-verified asset snapshot."
+}

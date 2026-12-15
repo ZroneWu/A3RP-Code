@@ -1,0 +1,40 @@
+{{ content | trim }}
+
+Each image contains one or more chemical reaction flowcharts.
+Your task is to analyze the diagram and extract structured information about all arrows and all reaction equations, including reactants, products, and conditions.
+
+First, output all arrows in the image using the following special token format:
+<arw> x1 y1 x2 y2 <type>
+Where:
+x1 y1 = top-left corner of arrow bounding box
+x2 y2 = bottom-right corner
+<type> is one of:
+- <sin> : single-direction arrow
+- <bid> : bidirectional arrow
+- <m21> : multi-start single-end arrow
+- <12m> : single-start multi-end arrow
+- <m2m> : multi-start multi-end arrow
+- <nor> : "no reaction" arrow
+Output one <arw> entry per arrow.
+
+After listing all arrows, output all reaction equations in the order they appear (left to right, top to bottom).
+Use the following special token format:
+<rxn><rct>x1 y1 x2 y2<mol>x1 y1 x2 y2<txt><cnd>x1 y1 x2 y2<txt><prd>x1 y1 x2 y2<mol>
+Specifications:
+- Each reaction starts with <rxn>
+- Reactants section starts with <rct>
+- Conditions section starts with <cnd>
+- Products section starts with <prd>
+- Each chemical entity is represented by:
+  - x1, y1: top-left corner coordinates (floating point numbers)
+  - x2, y2: bottom-right corner coordinates (floating point numbers)
+  - <type>: either <mol> for molecular structures or <txt> for text blocks
+- If a section has no entities, the section token should still appear
+- Multiple reactions should be output sequentially using the same format
+
+Example for multiple reactions with multiple arrows:
+<arw> 70 23 120 44 <sin>
+<arw> 240 29 280 69 <bid>
+<rxn><rct>10 20 50 60 <mol><cnd>70 25 120 45 <txt><prd>140 22 180 62 <mol>
+<rxn><rct>200 30 240 70 <mol><cnd><prd>280 28 320 68 <mol>
+<rxn><rct>280 28 320 68 <mol><cnd><prd>200 30 240 70 <mol>

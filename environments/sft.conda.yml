@@ -1,0 +1,40 @@
+name: a3rp-sft
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11.0
+  - pip=26.0.1
+  - setuptools=81.0.0
+  - wheel=0.46.3
+  - pip:
+      - --index-url https://download.pytorch.org/whl/cu128
+      - --extra-index-url https://pypi.org/simple
+      - torch==2.8.0
+      - torchvision==0.23.0
+      - torchaudio==2.8.0
+      - transformers==5.2.0
+      - huggingface-hub==1.11.0
+      - datasets==4.0.0
+      - accelerate==1.11.0
+      - peft==0.18.1
+      - trl==0.24.0
+      - deepspeed==0.17.6
+      - torchdata==0.11.0
+      - qwen-vl-utils==0.0.14
+      - safetensors==0.7.0
+      - sentencepiece==0.2.1
+      - tiktoken==0.12.0
+      - einops==0.8.2
+      - scipy==1.17.1
+      - matplotlib==3.10.8
+      - fire==0.7.1
+      - omegaconf==2.3.0
+      - packaging==26.0
+      - protobuf==7.34.1
+      - pyyaml==6.0.3
+      - pillow==11.3.0
+      - numpy==2.4.4
+      - pandas==2.3.3
+      - ninja==1.13.0
+      - av==16.0.0
+      - pydantic>=2

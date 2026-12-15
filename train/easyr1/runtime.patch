@@ -1,0 +1,1051 @@
+diff --git a/verl/models/transformers/qwen2_vl.py b/verl/models/transformers/qwen2_vl.py
+index 4767b2088666647cf8df67f1eb53c8fa1333213f..21280a8638de9227346c38d550c853c507bda0da 100644
+--- a/verl/models/transformers/qwen2_vl.py
++++ b/verl/models/transformers/qwen2_vl.py
+@@ -145,13 +145,29 @@ def _get_input_embeds(
+         image_embeds = model.visual(pixel_values, grid_thw=image_grid_thw)
+         n_image_tokens = (input_ids == model.config.image_token_id).sum().item()
+         n_image_features = image_embeds.shape[0]
+-        if n_image_tokens != n_image_features:
++        image_token_mask = input_ids == model.config.image_token_id
++        if n_image_tokens < n_image_features:
+             raise ValueError(
+                 f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {n_image_features}"
+             )
+ 
+-        mask = input_ids == model.config.image_token_id
+-        mask_unsqueezed = mask.unsqueeze(-1)
++        # vLLM can very rarely leave one illegal image placeholder in a sampled
++        # response even though the sampling logit bias blocks the image token.
++        # The visual features still correspond to the prompt images, so keep
++        # only the prompt-sized prefix of image placeholders and let any
++        # overflow use its normal text embedding.  This preserves the exact
++        # training configuration while preventing a stochastic one-token crash.
++        if n_image_tokens > n_image_features:
++            image_positions = image_token_mask.nonzero(as_tuple=False)
++            image_token_mask = torch.zeros_like(image_token_mask)
++            image_token_mask[tuple(image_positions[:n_image_features].T)] = True
++            print(
++                "Warning: ignoring overflow image placeholders in sampled response: "
++                f"tokens={n_image_tokens}, features={n_image_features}",
++                flush=True,
++            )
++
++        mask_unsqueezed = image_token_mask.unsqueeze(-1)
+         mask_expanded = mask_unsqueezed.expand_as(inputs_embeds)
+         image_mask = mask_expanded.to(inputs_embeds.device)
+ 
+diff --git a/verl/trainer/config.py b/verl/trainer/config.py
+index b0e8b22acfd92fda4e8982bc458d8a9fe98473e3..a6664dcef489130ea214d585fa633d0c12212241 100644
+--- a/verl/trainer/config.py
++++ b/verl/trainer/config.py
+@@ -21,6 +21,7 @@ from typing import Optional, Tuple
+ 
+ from ..utils.py_functional import get_abs_path
+ from ..workers.config import WorkerConfig
++from .validation import validate_validation_primary_metric
+ 
+ 
+ def recursive_post_init(dataclass_obj):
+@@ -36,6 +37,8 @@ def recursive_post_init(dataclass_obj):
+ class DataConfig:
+     train_files: str = ""
+     val_files: str = ""
++    mix_multiplicator: Optional[str] = None
++    """comma-separated positive integer multipliers matched to `train_files`, e.g. "1,2,5"""
+     prompt_key: str = "prompt"
+     answer_key: str = "answer"
+     image_key: str = "images"
+@@ -55,6 +58,8 @@ class DataConfig:
+     max_pixels: Optional[int] = 4194304
+     filter_overlong_prompts: bool = True
+     filter_overlong_prompts_workers: int = 16
++    disable_dataset_cache: bool = False
++    """force local source reload and prompt-filter recomputation"""
+ 
+     def post_init(self):
+         self.image_dir = get_abs_path(self.image_dir, prompt="Image directory")
+@@ -96,8 +101,8 @@ class AlgorithmConfig:
+ 
+ @dataclass
+ class TrainerConfig:
+-    total_epochs: int = 15
+-    """total epochs for training"""
++    total_epochs: float = 15
++    """total epochs for training, supports fractional values (e.g. 0.5) to stop mid-epoch"""
+     max_steps: Optional[int] = None
+     """max steps for training, if specified, total_epochs is ignored"""
+     project_name: str = "easy_r1"
+@@ -122,6 +127,8 @@ class TrainerConfig:
+     """validate only, skip training"""
+     val_generations_to_log: int = 0
+     """number of generations to log for validation"""
++    validation_primary_metric: str = "f1_reward"
++    """metric used to rank and prune checkpoints: f1_reward or rp_micro_f1"""
+     save_freq: int = -1
+     """save frequency, -1 means no saving"""
+     save_limit: int = -1
+@@ -138,6 +145,7 @@ class TrainerConfig:
+     """automatically find the last checkpoint in the save checkpoint path to resume training"""
+ 
+     def post_init(self):
++        self.validation_primary_metric = validate_validation_primary_metric(self.validation_primary_metric)
+         if self.save_checkpoint_path is None:
+             self.save_checkpoint_path = os.path.join("checkpoints", self.project_name, self.experiment_name)
+ 
+diff --git a/verl/trainer/data_loader.py b/verl/trainer/data_loader.py
+index 2bbc18c2228d5697f51f46a059672f5a819575fc..2257a2ec23630d8040223489ef3b4e57cbb0cb9a 100644
+--- a/verl/trainer/data_loader.py
++++ b/verl/trainer/data_loader.py
+@@ -41,6 +41,8 @@ def create_dataloader(config: DataConfig, tokenizer: PreTrainedTokenizer, proces
+         max_pixels=config.max_pixels,
+         filter_overlong_prompts=config.filter_overlong_prompts,
+         filter_overlong_prompts_workers=config.filter_overlong_prompts_workers,
++        mix_multiplicator=config.mix_multiplicator,
++        disable_dataset_cache=config.disable_dataset_cache,
+     )
+     # use sampler for better ckpt resume
+     if config.shuffle:
+@@ -81,6 +83,7 @@ def create_dataloader(config: DataConfig, tokenizer: PreTrainedTokenizer, proces
+         min_pixels=config.min_pixels,
+         max_pixels=config.max_pixels,
+         filter_overlong_prompts=config.filter_overlong_prompts,
++        disable_dataset_cache=config.disable_dataset_cache,
+     )
+ 
+     if config.val_batch_size == -1:
+diff --git a/verl/trainer/main.py b/verl/trainer/main.py
+index 045180e8742bcd96c127f58dff3190839ac7652a..7d412c4108daac5279bca293b71354d77fb15b17 100644
+--- a/verl/trainer/main.py
++++ b/verl/trainer/main.py
+@@ -13,8 +13,10 @@
+ # limitations under the License.
+ 
+ import json
++import os
+ 
+ import ray
++from filelock import FileLock, Timeout
+ from omegaconf import OmegaConf
+ 
+ from ..single_controller.ray import RayWorkerGroup
+@@ -32,6 +34,18 @@ class Runner:
+     """A runner for RL training."""
+ 
+     def run(self, config: PPOConfig):
++        save_checkpoint_path = config.trainer.save_checkpoint_path
++        os.makedirs(save_checkpoint_path, exist_ok=True)
++        lease_path = os.path.join(save_checkpoint_path, ".trainer-lease.lock")
++        try:
++            with FileLock(lease_path, timeout=0):
++                return self._run_with_checkpoint_lease(config)
++        except Timeout as exc:
++            raise RuntimeError(
++                f"another trainer already owns checkpoint root {save_checkpoint_path}"
++            ) from exc
++
++    def _run_with_checkpoint_lease(self, config: PPOConfig):
+         # print config
+         print(json.dumps(config.to_dict(), indent=2))
+ 
+@@ -84,7 +98,7 @@ class Runner:
+             val_reward_fn=val_reward_fn,
+         )
+         trainer.init_workers()
+-        trainer.fit()
++        trainer.fit(checkpoint_lease_held=True)
+ 
+ 
+ def main():
+diff --git a/verl/trainer/ray_trainer.py b/verl/trainer/ray_trainer.py
+index 78874aa2fd169fb8493f077da6eeeb8f45620722..a515a92212022792298de07a71ee6c2dcc9136ae 100644
+--- a/verl/trainer/ray_trainer.py
++++ b/verl/trainer/ray_trainer.py
+@@ -16,7 +16,6 @@ PPO Trainer with Ray-based single controller.
+ This trainer supports model-agonistic model initialization with huggingface.
+ """
+ 
+-import json
+ import os
+ import uuid
+ from collections import defaultdict
+@@ -28,6 +27,7 @@ from typing import Any, Optional, Type
+ import numpy as np
+ import ray
+ import torch
++from filelock import FileLock, Timeout
+ from ray.experimental.tqdm_ray import tqdm
+ from torchdata.stateful_dataloader import StatefulDataLoader
+ from transformers import PreTrainedTokenizer, ProcessorMixin
+@@ -37,7 +37,12 @@ from ..single_controller.base import Worker
+ from ..single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
+ from ..single_controller.ray.base import create_colocated_worker_cls
+ from ..utils import torch_functional as VF
+-from ..utils.checkpoint import CHECKPOINT_TRACKER, find_latest_ckpt, remove_obsolete_ckpt
++from ..utils.checkpoint import (
++    CHECKPOINT_TRACKER,
++    find_latest_ckpt,
++    prune_checkpoint_queues,
++    update_ckpt_queues,
++)
+ from ..utils.logger import Tracker
+ from ..utils.py_functional import convert_dict_to_str, timer, unflatten_dict
+ from ..utils.seqlen_balancing import get_seqlen_balanced_partitions, log_seqlen_unbalance
+@@ -59,6 +64,16 @@ from .metrics import (
+     compute_timing_metrics,
+     reduce_metrics,
+ )
++from .validation import (
++    atomic_write_checkpoint_tracker,
++    load_checkpoint_tracker,
++    select_validation_primary_score,
++    validate_checkpoint_metric_compatibility,
++    validate_checkpoint_root_match,
++    validate_checkpoint_resume_step,
++    validate_fresh_checkpoint_root,
++    validation_metric_log_key,
++)
+ 
+ 
+ class Role(IntEnum):
+@@ -182,7 +197,12 @@ class RayPPOTrainer:
+         self.val_reward_fn = val_reward_fn
+ 
+         self.val_reward_score = 0.0
++        self.val_f1_reward_score = 0.0
++        self.val_micro_f1_score: Optional[float] = None
++        self.val_primary_score = 0.0
+         self.best_val_reward_score = -1.0
++        self.best_val_f1_reward_score = -1.0
++        self.best_val_primary_score = -1.0
+         self.best_global_step = None
+ 
+         self.hybrid_engine = config.worker.hybrid_engine
+@@ -239,9 +259,10 @@ class RayPPOTrainer:
+             self.training_steps = config.trainer.max_steps
+         elif config.data.mini_rollout_batch_size is not None:
+             num_examples = len(train_dataloader) * config.data.mini_rollout_batch_size
+-            self.training_steps = num_examples // config.data.rollout_batch_size * config.trainer.total_epochs
++            steps_per_epoch = num_examples // config.data.rollout_batch_size
++            self.training_steps = max(1, int(steps_per_epoch * config.trainer.total_epochs))
+         else:
+-            self.training_steps = len(train_dataloader) * config.trainer.total_epochs
++            self.training_steps = max(1, int(len(train_dataloader) * config.trainer.total_epochs))
+ 
+         config.worker.actor.optim.training_steps = self.training_steps
+         config.worker.critic.optim.training_steps = self.training_steps
+@@ -306,58 +327,170 @@ class RayPPOTrainer:
+         self.actor_rollout_ref_wg.init_model()
+ 
+     def _save_checkpoint(self) -> None:
++        save_checkpoint_path = self.config.trainer.save_checkpoint_path
++        os.makedirs(save_checkpoint_path, exist_ok=True)
++        save_lock_path = os.path.join(save_checkpoint_path, ".checkpoint-save.lock")
++        try:
++            with FileLock(save_lock_path, timeout=0):
++                self._save_checkpoint_locked()
++        except Timeout as exc:
++            raise RuntimeError(
++                f"another writer is saving checkpoints under {save_checkpoint_path}"
++            ) from exc
++
++    def _save_checkpoint_locked(self) -> None:
+         # path: {save_checkpoint_path}/global_step_{global_step}/{actor,critic}
++        checkpointer_tracker_path = os.path.join(self.config.trainer.save_checkpoint_path, CHECKPOINT_TRACKER)
++        tracker_info = load_checkpoint_tracker(
++            checkpointer_tracker_path,
++            self.config.trainer.validation_primary_metric,
++            required=False,
++        )
++        folder_path = os.path.join(self.config.trainer.save_checkpoint_path, f"global_step_{self.global_step}")
++        if os.path.lexists(folder_path):
++            raise RuntimeError(f"refusing to overwrite existing checkpoint directory: {folder_path}")
++        staging_folder_path = os.path.join(
++            self.config.trainer.save_checkpoint_path,
++            f".global_step_{self.global_step}.incomplete.{uuid.uuid4().hex}",
++        )
++
++        primary_val_score = float(getattr(self, "val_primary_score", self.val_f1_reward_score))
++        if primary_val_score > self.best_val_primary_score:
++            self.best_val_primary_score = primary_val_score
++            self.best_global_step = self.global_step
++        if self.val_f1_reward_score > self.best_val_f1_reward_score:
++            self.best_val_f1_reward_score = self.val_f1_reward_score
+         if self.val_reward_score > self.best_val_reward_score:
+             self.best_val_reward_score = self.val_reward_score
+-            self.best_global_step = self.global_step
+ 
+-        remove_obsolete_ckpt(
+-            self.config.trainer.save_checkpoint_path,
+-            self.global_step,
+-            self.best_global_step,
+-            self.config.trainer.save_limit,
++        staging_actor_path = os.path.join(staging_folder_path, "actor")
++        self.actor_rollout_ref_wg.save_checkpoint(
++            staging_actor_path,
++            save_model_only=self.config.trainer.save_model_only,
+         )
+-        folder_path = os.path.join(self.config.trainer.save_checkpoint_path, f"global_step_{self.global_step}")
+-        actor_path = os.path.join(folder_path, "actor")
+-        self.actor_rollout_ref_wg.save_checkpoint(actor_path, save_model_only=self.config.trainer.save_model_only)
+ 
+         if self.use_critic:
+-            critic_path = os.path.join(folder_path, "critic")
+-            self.critic_wg.save_checkpoint(critic_path, save_model_only=self.config.trainer.save_model_only)
++            staging_critic_path = os.path.join(staging_folder_path, "critic")
++            self.critic_wg.save_checkpoint(
++                staging_critic_path,
++                save_model_only=self.config.trainer.save_model_only,
++            )
+ 
+-        dataloader_path = os.path.join(folder_path, "dataloader.pt")
++        dataloader_path = os.path.join(staging_folder_path, "dataloader.pt")
+         dataloader_state_dict = self.train_dataloader.state_dict()
+         torch.save(dataloader_state_dict, dataloader_path)
+ 
++        tracker_info_after_save = load_checkpoint_tracker(
++            checkpointer_tracker_path,
++            self.config.trainer.validation_primary_metric,
++            required=False,
++        )
++        if tracker_info_after_save != tracker_info:
++            raise RuntimeError(
++                "checkpoint tracker changed while checkpoint files were being written; "
++                "refusing to prune or replace concurrent state"
++            )
++        if os.path.lexists(folder_path):
++            raise RuntimeError(f"checkpoint directory appeared during save: {folder_path}")
++        os.replace(staging_folder_path, folder_path)
++        actor_path = os.path.join(folder_path, "actor")
++
++        save_limit = self.config.trainer.save_limit
++        queue_info = update_ckpt_queues(
++            self.config.trainer.save_checkpoint_path,
++            current_step=self.global_step,
++            current_val_score=primary_val_score,
++            top_n=max(save_limit - 1, 0) if save_limit > 0 else -1,
++            nearest_m=1 if save_limit > 0 else -1,
++            tracker_info=tracker_info or {},
++            cleanup=False,
++        )
++
+         checkpointer_tracker_info = {
+             "best_global_step": self.best_global_step,
++            "best_val_primary_score": round(self.best_val_primary_score, 6),
++            "validation_primary_metric": self.config.trainer.validation_primary_metric,
+             "best_val_reward_score": round(self.best_val_reward_score, 4),
++            "best_val_f1_reward": round(self.best_val_f1_reward_score, 6),
+             "last_global_step": self.global_step,
++            "last_val_primary_score": round(primary_val_score, 6),
++            "last_val_reward_score": round(float(self.val_reward_score), 6),
++            "last_val_f1_reward": round(float(self.val_f1_reward_score), 6),
++            "prune_metric": validation_metric_log_key(self.config.trainer.validation_primary_metric),
+             "last_actor_path": os.path.abspath(actor_path),
+         }
+-        checkpointer_tracker_path = os.path.join(self.config.trainer.save_checkpoint_path, CHECKPOINT_TRACKER)
+-        with open(checkpointer_tracker_path, "w") as f:
+-            json.dump(checkpointer_tracker_info, f, ensure_ascii=False, indent=2)
++        checkpointer_tracker_info.update(queue_info)
++        atomic_write_checkpoint_tracker(checkpointer_tracker_path, checkpointer_tracker_info)
++        if save_limit > 0:
++            prune_checkpoint_queues(
++                self.config.trainer.save_checkpoint_path,
++                checkpointer_tracker_info,
++            )
+ 
+     def _load_checkpoint(self) -> None:
++        save_tracker_path = os.path.join(self.config.trainer.save_checkpoint_path, CHECKPOINT_TRACKER)
++        save_tracker_info = load_checkpoint_tracker(
++            save_tracker_path,
++            self.config.trainer.validation_primary_metric,
++            required=False,
++        )
++        tracker_info: Optional[dict[str, Any]] = None
++
+         if self.config.trainer.load_checkpoint_path is not None:
+-            load_checkpoint_path = self.config.trainer.load_checkpoint_path
++            load_checkpoint_path = os.path.normpath(self.config.trainer.load_checkpoint_path)
++            validate_checkpoint_root_match(
++                load_checkpoint_path,
++                self.config.trainer.save_checkpoint_path,
++            )
++            explicit_tracker_path = os.path.join(os.path.dirname(load_checkpoint_path), CHECKPOINT_TRACKER)
++            tracker_info = load_checkpoint_tracker(
++                explicit_tracker_path,
++                self.config.trainer.validation_primary_metric,
++                required=True,
++            )
++            if (
++                os.path.realpath(explicit_tracker_path) == os.path.realpath(save_tracker_path)
++                and tracker_info != save_tracker_info
++            ):
++                raise RuntimeError("checkpoint tracker changed while resolving explicit load_checkpoint_path")
+         elif self.config.trainer.find_last_checkpoint:
+-            load_checkpoint_path, tracker_info = find_latest_ckpt(self.config.trainer.save_checkpoint_path)
++            load_checkpoint_path, discovered_tracker_info = find_latest_ckpt(
++                self.config.trainer.save_checkpoint_path
++            )
++            if discovered_tracker_info != save_tracker_info:
++                raise RuntimeError("checkpoint tracker changed while resolving the latest checkpoint")
++            tracker_info = discovered_tracker_info
+             if tracker_info is not None:
+-                self.best_val_reward_score = tracker_info.get("best_val_reward_score", 0.0)
+-                self.best_global_step = tracker_info.get("best_global_step", 0)
++                validate_checkpoint_metric_compatibility(
++                    tracker_info, self.config.trainer.validation_primary_metric
++                )
+         else:
+             load_checkpoint_path = None
+ 
+         if load_checkpoint_path is None:
++            validate_fresh_checkpoint_root(
++                self.config.trainer.save_checkpoint_path,
++                save_tracker_info,
++            )
+             return
+ 
+-        if "global_step_" not in load_checkpoint_path.strip(os.path.sep).split(os.path.sep)[-1]:
+-            raise ValueError("`load_checkpoint_path` should end with `global_step_*`.")
++        assert tracker_info is not None
++        checkpoint_step = validate_checkpoint_resume_step(load_checkpoint_path, tracker_info)
++
++        self.best_val_reward_score = tracker_info.get("best_val_reward_score", 0.0)
++        self.best_val_f1_reward_score = tracker_info.get(
++            "best_val_f1_reward", tracker_info.get("best_val_reward_score", 0.0)
++        )
++        fallback_primary_score = (
++            self.best_val_f1_reward_score
++            if self.config.trainer.validation_primary_metric == "f1_reward"
++            else self.best_val_reward_score
++        )
++        self.best_val_primary_score = tracker_info.get("best_val_primary_score", fallback_primary_score)
++        self.best_global_step = tracker_info.get("best_global_step", 0)
+ 
+         print(f"Load from checkpoint: {load_checkpoint_path}.")
+-        self.global_step = int(load_checkpoint_path.strip(os.path.sep).split("global_step_")[-1])
++        self.global_step = checkpoint_step
+         actor_path = os.path.join(load_checkpoint_path, "actor")
+         self.actor_rollout_ref_wg.load_checkpoint(actor_path)
+         if self.use_critic:
+@@ -440,8 +573,44 @@ class RayPPOTrainer:
+ 
+         self.actor_rollout_ref_wg.release_rollout_engine()
+         self._maybe_log_val_generations(sample_inputs, sample_outputs, sample_labels, sample_scores)
+-        self.val_reward_score = torch.cat(reward_tensor_lst, dim=0).sum(-1).mean().item()
+-        val_reward_metrics = {f"val/{key}_reward": value for key, value in reduce_metrics(reward_metrics_lst).items()}
++        # self.val_reward_score = torch.cat(reward_tensor_lst, dim=0).sum(-1).mean().item()
++        # Calculate micro-average metrics if available (e.g. for object detection / reaction recognition)
++        micro_reward_metrics = {}
++        self.val_micro_f1_score = None
++        if all(k in reward_metrics_lst for k in ['gold_hits', 'gold_total', 'pred_hits', 'pred_total']):
++            total_gold_hits = sum(reward_metrics_lst['gold_hits'])
++            total_gold_total = sum(reward_metrics_lst['gold_total'])
++            total_pred_hits = sum(reward_metrics_lst['pred_hits'])
++            total_pred_total = sum(reward_metrics_lst['pred_total'])
++
++            micro_precision = total_pred_hits / total_pred_total if total_pred_total > 0 else 0.0
++            micro_recall = total_gold_hits / total_gold_total if total_gold_total > 0 else 0.0
++            micro_f1 = 2 * micro_precision * micro_recall / (micro_precision + micro_recall) if (micro_precision + micro_recall) > 0 else 0.0
++
++            micro_reward_metrics['val/micro_precision'] = micro_precision
++            micro_reward_metrics['val/micro_recall'] = micro_recall
++            micro_reward_metrics['val/micro_f1'] = micro_f1
++
++            # Use micro_f1 as the primary validation score if available
++            self.val_reward_score = micro_f1
++            self.val_micro_f1_score = micro_f1
++
++        reduced_reward_metrics = reduce_metrics(reward_metrics_lst)
++        if "f1_reward" in reduced_reward_metrics:
++            self.val_f1_reward_score = float(reduced_reward_metrics["f1_reward"])
++        else:
++            self.val_f1_reward_score = float(self.val_reward_score)
++
++        self.val_primary_score = select_validation_primary_score(
++            self.config.trainer.validation_primary_metric,
++            reward_score=self.val_reward_score,
++            f1_reward=self.val_f1_reward_score,
++            rp_micro_f1=self.val_micro_f1_score,
++        )
++        val_reward_metrics = {f"val/{key}_reward": value for key, value in reduced_reward_metrics.items()}
++        val_reward_metrics.update(micro_reward_metrics)
++        val_reward_metrics["val/f1_reward"] = self.val_f1_reward_score
++        val_reward_metrics["val/primary_score"] = self.val_primary_score
+         val_length_metrics = {f"val_{key}": value for key, value in reduce_metrics(length_metrics_lst).items()}
+         print("Finish validation.")
+         return {"val/reward_score": self.val_reward_score, **val_reward_metrics, **val_length_metrics}
+@@ -558,7 +727,21 @@ class RayPPOTrainer:
+ 
+                 return batch[: self.config.data.rollout_batch_size * self.config.worker.rollout.n]
+ 
+-    def fit(self):
++    def fit(self, checkpoint_lease_held: bool = False):
++        if checkpoint_lease_held:
++            return self._fit_with_checkpoint_lease()
++        save_checkpoint_path = self.config.trainer.save_checkpoint_path
++        os.makedirs(save_checkpoint_path, exist_ok=True)
++        lease_path = os.path.join(save_checkpoint_path, ".trainer-lease.lock")
++        try:
++            with FileLock(lease_path, timeout=0):
++                return self._fit_with_checkpoint_lease()
++        except Timeout as exc:
++            raise RuntimeError(
++                f"another trainer already owns checkpoint root {save_checkpoint_path}"
++            ) from exc
++
++    def _fit_with_checkpoint_lease(self):
+         """
+         The training loop of PPO.
+         The driver process only need to call the compute functions of the worker group through RPC to construct the PPO dataflow.
+diff --git a/verl/trainer/validation.py b/verl/trainer/validation.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c58515a7d325390c78aa3ef58bd0873f2e27e623
+--- /dev/null
++++ b/verl/trainer/validation.py
+@@ -0,0 +1,198 @@
++"""Validation metric helpers with no trainer or distributed-runtime dependencies."""
++
++from __future__ import annotations
++
++import json
++import os
++import tempfile
++from pathlib import Path
++from typing import Any, Mapping, Optional
++
++
++VALIDATION_PRIMARY_METRICS = frozenset({"f1_reward", "rp_micro_f1"})
++VALIDATION_METRIC_LOG_KEYS = {
++    "f1_reward": "val/f1_reward",
++    "rp_micro_f1": "val/micro_f1",
++}
++
++
++def validate_validation_primary_metric(metric: str) -> str:
++    """Validate and normalize the checkpoint-selection metric name."""
++
++    normalized = str(metric).strip()
++    if normalized not in VALIDATION_PRIMARY_METRICS:
++        choices = ", ".join(sorted(VALIDATION_PRIMARY_METRICS))
++        raise ValueError(f"validation_primary_metric must be one of {choices}, got {metric!r}")
++    return normalized
++
++
++def validation_metric_log_key(metric: str) -> str:
++    """Return the logger key corresponding to a validated metric name."""
++
++    return VALIDATION_METRIC_LOG_KEYS[validate_validation_primary_metric(metric)]
++
++
++def select_validation_primary_score(
++    metric: str,
++    *,
++    reward_score: float,
++    f1_reward: float,
++    rp_micro_f1: Optional[float],
++) -> float:
++    """Resolve the score used for best-checkpoint selection and pruning."""
++
++    metric = validate_validation_primary_metric(metric)
++    if metric == "f1_reward":
++        return float(f1_reward)
++    if rp_micro_f1 is None:
++        raise RuntimeError(
++            "validation_primary_metric='rp_micro_f1' requires "
++            "gold_hits/gold_total/pred_hits/pred_total reward counters"
++        )
++    return float(rp_micro_f1)
++
++
++def validate_checkpoint_metric_compatibility(
++    tracker_info: Mapping[str, Any],
++    expected_metric: str,
++) -> str:
++    """Reject checkpoint queues created with a different ranking metric.
++
++    Historical trackers predate the explicit field and always ranked on
++    ``f1_reward``, so a missing field is interpreted as that legacy default.
++    """
++
++    expected_metric = validate_validation_primary_metric(expected_metric)
++    actual_metric = validate_validation_primary_metric(
++        tracker_info.get("validation_primary_metric", "f1_reward")
++    )
++    if actual_metric != expected_metric:
++        raise RuntimeError(
++            "checkpoint validation metric mismatch: "
++            f"tracker uses {actual_metric!r}, config requests {expected_metric!r}"
++        )
++    return actual_metric
++
++
++def load_checkpoint_tracker(
++    tracker_path: str | Path,
++    expected_metric: str,
++    *,
++    required: bool,
++) -> Optional[dict[str, Any]]:
++    """Load one tracker and fail closed on malformed or incompatible state."""
++
++    path = Path(tracker_path)
++    if not path.is_file():
++        if required:
++            raise RuntimeError(f"missing checkpoint tracker: {path}")
++        return None
++
++    try:
++        with path.open("rb") as stream:
++            tracker_info = json.load(stream)
++    except Exception as exc:
++        raise RuntimeError(f"failed to read checkpoint tracker {path}: {exc}") from exc
++
++    if not isinstance(tracker_info, dict):
++        raise RuntimeError(f"checkpoint tracker must contain a JSON object: {path}")
++    validate_checkpoint_metric_compatibility(tracker_info, expected_metric)
++    return tracker_info
++
++
++def atomic_write_checkpoint_tracker(
++    tracker_path: str | Path,
++    tracker_info: Mapping[str, Any],
++) -> None:
++    """Durably replace a tracker without exposing a truncated JSON file."""
++
++    path = Path(tracker_path)
++    path.parent.mkdir(parents=True, exist_ok=True)
++    payload = (json.dumps(dict(tracker_info), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
++    temporary_name: Optional[str] = None
++    try:
++        with tempfile.NamedTemporaryFile(
++            mode="wb",
++            dir=path.parent,
++            prefix=f".{path.name}.",
++            suffix=".tmp",
++            delete=False,
++        ) as stream:
++            temporary_name = stream.name
++            stream.write(payload)
++            stream.flush()
++            os.fsync(stream.fileno())
++        os.chmod(temporary_name, 0o644)
++        os.replace(temporary_name, path)
++        temporary_name = None
++        try:
++            directory_fd = os.open(path.parent, os.O_RDONLY)
++            try:
++                os.fsync(directory_fd)
++            finally:
++                os.close(directory_fd)
++        except OSError:
++            # Some network filesystems do not support fsync on directories.
++            pass
++    finally:
++        if temporary_name is not None:
++            try:
++                Path(temporary_name).unlink()
++            except FileNotFoundError:
++                pass
++
++
++def validate_fresh_checkpoint_root(
++    save_checkpoint_path: str | Path,
++    tracker_info: Optional[Mapping[str, Any]],
++) -> None:
++    """Reject a fresh run that would mix with an existing checkpoint lineage."""
++
++    root = Path(save_checkpoint_path)
++    checkpoint_entries = sorted(path.name for path in root.glob("global_step_*")) if root.exists() else []
++    if tracker_info is not None or checkpoint_entries:
++        raise RuntimeError(
++            "save_checkpoint_path already contains checkpoint state but resume is disabled: "
++            f"tracker_present={tracker_info is not None}, checkpoint_entries={checkpoint_entries}; "
++            "enable find_last_checkpoint or choose a new output directory"
++        )
++
++
++def validate_checkpoint_root_match(
++    checkpoint_path: str | Path,
++    save_checkpoint_path: str | Path,
++) -> None:
++    """Disallow implicit checkpoint forks that would mix independent queues."""
++
++    source_root = Path(checkpoint_path).resolve().parent
++    save_root = Path(save_checkpoint_path).resolve()
++    if source_root != save_root:
++        raise RuntimeError(
++            "load_checkpoint_path and save_checkpoint_path must use the same checkpoint root: "
++            f"source={source_root}, save={save_root}; use a new explicit fork workflow instead"
++        )
++
++
++def validate_checkpoint_resume_step(
++    checkpoint_path: str | Path,
++    tracker_info: Mapping[str, Any],
++) -> int:
++    """Require an explicit resume path to be the tracker's latest checkpoint."""
++
++    checkpoint_name = Path(checkpoint_path).name
++    prefix = "global_step_"
++    if not checkpoint_name.startswith(prefix):
++        raise ValueError("`load_checkpoint_path` should end with `global_step_*`.")
++    try:
++        checkpoint_step = int(checkpoint_name[len(prefix) :])
++    except ValueError as exc:
++        raise ValueError("`load_checkpoint_path` should end with `global_step_*`.") from exc
++
++    tracker_last_step = tracker_info.get("last_global_step")
++    if tracker_last_step is None or int(tracker_last_step) != checkpoint_step:
++        raise RuntimeError(
++            "checkpoint path does not match tracker last_global_step: "
++            f"path step {checkpoint_step}, tracker step {tracker_last_step!r}; "
++            "resume the latest checkpoint or fork into a new output directory"
++        )
++    return checkpoint_step
+diff --git a/verl/utils/checkpoint/__init__.py b/verl/utils/checkpoint/__init__.py
+index ee26fbbcbfcc73fc78dad6d4cc647b6edf253714..61af51410e868ec890eadef1f93e6960f04f07cd 100644
+--- a/verl/utils/checkpoint/__init__.py
++++ b/verl/utils/checkpoint/__init__.py
+@@ -12,7 +12,19 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
+-from .checkpoint_manager import CHECKPOINT_TRACKER, find_latest_ckpt, remove_obsolete_ckpt
++from .checkpoint_manager import (
++    CHECKPOINT_TRACKER,
++    find_latest_ckpt,
++    prune_checkpoint_queues,
++    remove_obsolete_ckpt,
++    update_ckpt_queues,
++)
+ 
+ 
+-__all__ = ["CHECKPOINT_TRACKER", "find_latest_ckpt", "remove_obsolete_ckpt"]
++__all__ = [
++    "CHECKPOINT_TRACKER",
++    "find_latest_ckpt",
++    "prune_checkpoint_queues",
++    "remove_obsolete_ckpt",
++    "update_ckpt_queues",
++]
+diff --git a/verl/utils/checkpoint/checkpoint_manager.py b/verl/utils/checkpoint/checkpoint_manager.py
+index 32a4ac2c79daa8790248b1529820716c1ef05a99..969553243447a12e0f49f524b1942c73b7ddc336 100644
+--- a/verl/utils/checkpoint/checkpoint_manager.py
++++ b/verl/utils/checkpoint/checkpoint_manager.py
+@@ -167,3 +167,131 @@ def remove_obsolete_ckpt(
+             print(f"Removed obsolete checkpoint: {folder_path}")
+         except Exception as e:
+             print(f"Failed to remove {folder_path}: {e}")
++
++
++def update_ckpt_queues(
++    path: str,
++    current_step: int,
++    current_val_score: float,
++    top_n: int,
++    nearest_m: int,
++    tracker_info: Optional[dict[str, Any]] = None,
++    directory_format: str = "global_step_{}",
++    current_subscores: Optional[dict[str, float]] = None,
++    cleanup: bool = True,
++) -> dict[str, Any]:
++    """Maintain a dual-queue checkpoint policy: top-N by val_score + nearest-M by step (FIFO).
++
++    Flow per call (one new ckpt at current_step with current_val_score):
++      1. Push (current_step, current_val_score) into the nearest-M queue.
++      2. While the queue exceeds nearest_m, pop the oldest and evaluate it for top-N entry.
++         - top_n queue not full -> add it.
++         - top_n full and evicted score > min(top_n) -> replace, the displaced one is deleted from disk.
++         - otherwise -> delete the evicted ckpt from disk.
++      3. For each name in current_subscores, also pin the per-subset best ckpt: if the new score
++         beats the recorded best, record (step, score). Pinned dirs survive cleanup.
++      4. If ``cleanup`` is true, remove on-disk checkpoint directories not
++         tracked by the new queue state.
++
++    Returns the updated queue state to merge into the persistent tracker file.
++    Callers that publish the tracker transactionally should pass
++    ``cleanup=False``, atomically publish the returned state, and then call
++    :func:`prune_checkpoint_queues`.
++    """
++    if top_n <= 0 and nearest_m <= 0 and not current_subscores:
++        return {}
++
++    tracker_info = tracker_info or {}
++    nearest: list[dict[str, Any]] = [dict(x) for x in tracker_info.get("nearest_m_ckpts", [])]
++    top_list: list[dict[str, Any]] = [dict(x) for x in tracker_info.get("top_n_ckpts", [])]
++    best_subset: dict[str, dict[str, Any]] = {
++        k: dict(v) for k, v in (tracker_info.get("best_subset_ckpts") or {}).items()
++    }
++    if current_subscores:
++        for name, score in current_subscores.items():
++            if score is None:
++                continue
++            prev = best_subset.get(name)
++            if prev is None or float(score) > prev.get("score", float("-inf")):
++                best_subset[name] = {"step": current_step, "score": float(score)}
++
++    nearest = [x for x in nearest if x.get("step") != current_step]
++    if nearest_m > 0:
++        nearest.append({"step": current_step, "val_score": float(current_val_score)})
++    elif top_n > 0:
++        # Degenerate config: only top-N is enabled. Bypass nearest queue entirely.
++        if not any(x.get("step") == current_step for x in top_list):
++            if len(top_list) < top_n:
++                top_list.append({"step": current_step, "val_score": float(current_val_score)})
++            else:
++                min_idx = min(range(len(top_list)), key=lambda i: top_list[i]["val_score"])
++                if float(current_val_score) > top_list[min_idx]["val_score"]:
++                    top_list[min_idx] = {"step": current_step, "val_score": float(current_val_score)}
++
++    while nearest_m > 0 and len(nearest) > nearest_m:
++        evicted = nearest.pop(0)
++        if any(x.get("step") == evicted["step"] for x in top_list):
++            continue
++        if top_n <= 0:
++            continue  # top-N disabled — let the cleanup pass remove this dir
++        if len(top_list) < top_n:
++            top_list.append(evicted)
++        else:
++            min_idx = min(range(len(top_list)), key=lambda i: top_list[i]["val_score"])
++            if evicted["val_score"] > top_list[min_idx]["val_score"]:
++                top_list[min_idx] = evicted
++            # else: evicted stays out, dir gets removed in cleanup pass
++
++    top_list.sort(key=lambda x: (-x["val_score"], -x["step"]))
++    nearest.sort(key=lambda x: x["step"])
++
++    queue_info = {
++        "nearest_m_ckpts": nearest,
++        "top_n_ckpts": top_list,
++        "best_subset_ckpts": best_subset,
++    }
++    if cleanup:
++        prune_checkpoint_queues(
++            path,
++            {"last_global_step": current_step, **queue_info},
++            directory_format=directory_format,
++        )
++    return queue_info
++
++
++def prune_checkpoint_queues(
++    path: str,
++    tracker_info: dict[str, Any],
++    directory_format: str = "global_step_{}",
++) -> None:
++    """Remove only directories excluded by an already-published tracker."""
++
++    last_global_step = tracker_info.get("last_global_step")
++    if last_global_step is None:
++        raise ValueError("checkpoint tracker is missing last_global_step")
++
++    keep_steps = {int(last_global_step)}
++    best_global_step = tracker_info.get("best_global_step")
++    if best_global_step is not None:
++        keep_steps.add(int(best_global_step))
++    keep_steps.update(int(item["step"]) for item in tracker_info.get("nearest_m_ckpts", []))
++    keep_steps.update(int(item["step"]) for item in tracker_info.get("top_n_ckpts", []))
++    keep_steps.update(
++        int(item["step"]) for item in (tracker_info.get("best_subset_ckpts") or {}).values()
++    )
++
++    if not os.path.exists(path):
++        return
++    pattern = re.escape(directory_format).replace(r"\{\}", r"(\d+)")
++    for folder in os.listdir(path):
++        if match := re.fullmatch(pattern, folder):
++            step = int(match.group(1))
++            if step not in keep_steps:
++                folder_path = os.path.join(path, folder)
++                try:
++                    shutil.rmtree(folder_path)
++                    if os.path.lexists(folder_path):
++                        raise OSError(f"checkpoint directory still exists after pruning: {folder_path}")
++                    print(f"Removed obsolete checkpoint: {folder_path}")
++                except Exception as e:
++                    raise RuntimeError(f"Failed to remove obsolete checkpoint {folder_path}: {e}") from e
+diff --git a/verl/utils/dataset.py b/verl/utils/dataset.py
+index a6ba9133a2f3a4fd13ec5b258ee74a8c37006268..7266dff99cf52f5ad8c5cf9f3714276abdae5c48 100644
+--- a/verl/utils/dataset.py
++++ b/verl/utils/dataset.py
+@@ -20,7 +20,7 @@ from typing import Any, Optional, Union
+ 
+ import numpy as np
+ import torch
+-from datasets import load_dataset
++from datasets import concatenate_datasets, load_dataset
+ from jinja2 import Template
+ from PIL import Image
+ from PIL.Image import Image as ImageObject
+@@ -84,6 +84,34 @@ def process_video(
+     return fetch_video(vision_info, return_video_sample_fps=return_fps)
+ 
+ 
++def _load_single_dataset(data_path: str, disable_cache: bool = False):
++    if "@" in data_path:
++        data_path, data_split = data_path.rsplit("@", maxsplit=1)
++    else:
++        data_split = "train"
++
++    cache_kwargs = {"download_mode": "force_redownload"} if disable_cache else {}
++
++    if os.path.isdir(data_path):
++        file_type = os.path.splitext(os.listdir(data_path)[0])[-1][1:].replace("jsonl", "json")
++        return load_dataset(file_type, data_dir=data_path, split=data_split, **cache_kwargs)
++    elif os.path.isfile(data_path):
++        file_type = os.path.splitext(data_path)[-1][1:].replace("jsonl", "json")
++        return load_dataset(file_type, data_files=data_path, split=data_split, **cache_kwargs)
++    else:
++        return load_dataset(data_path, split=data_split)
++
++
++def _parse_mix_multipliers(value: Optional[str], count: int) -> list[int]:
++    tokens = ["1"] * count if value is None else [item.strip() for item in value.split(",")]
++    if len(tokens) != count or any(not token for token in tokens):
++        raise ValueError("mix_multiplicator must contain one integer for every train file")
++    multipliers = [int(token) for token in tokens]
++    if any(multiplier <= 0 for multiplier in multipliers):
++        raise ValueError("mix_multiplicator values must be positive integers")
++    return multipliers
++
++
+ class RLHFDataset(Dataset):
+     """
+     We assume the dataset contains a column that contains prompts and other information
+@@ -107,6 +135,8 @@ class RLHFDataset(Dataset):
+         max_pixels: Optional[int] = None,
+         filter_overlong_prompts: bool = True,
+         filter_overlong_prompts_workers: int = 16,
++        mix_multiplicator: Optional[str] = None,
++        disable_dataset_cache: bool = False,
+     ):
+         self.tokenizer = tokenizer
+         self.processor = processor
+@@ -121,21 +151,16 @@ class RLHFDataset(Dataset):
+         self.min_pixels = min_pixels
+         self.max_pixels = max_pixels
+ 
+-        if "@" in data_path:
+-            data_path, data_split = data_path.split("@")
+-        else:
+-            data_split = "train"
+-
+-        if os.path.isdir(data_path):
+-            # when we use dataset builder, we should always refer to the train split
+-            file_type = os.path.splitext(os.listdir(data_path)[0])[-1][1:].replace("jsonl", "json")
+-            self.dataset = load_dataset(file_type, data_dir=data_path, split=data_split)
+-        elif os.path.isfile(data_path):
+-            file_type = os.path.splitext(data_path)[-1][1:].replace("jsonl", "json")
+-            self.dataset = load_dataset(file_type, data_files=data_path, split=data_split)
+-        else:
+-            # load remote dataset from huggingface hub
+-            self.dataset = load_dataset(data_path, split=data_split)
++        data_paths = [path.strip() for path in data_path.split(",")]
++        if not data_paths or any(not path for path in data_paths):
++            raise ValueError("data_path must contain at least one dataset")
++        multipliers = _parse_mix_multipliers(mix_multiplicator, len(data_paths))
++        datasets = []
++        for path, multiplier in zip(data_paths, multipliers):
++            dataset = _load_single_dataset(path, disable_cache=disable_dataset_cache)
++            datasets.extend([dataset] * multiplier)
++
++        self.dataset = datasets[0] if len(datasets) == 1 else concatenate_datasets(datasets)
+ 
+         self.format_prompt = None
+         if format_prompt:
+@@ -147,6 +172,7 @@ class RLHFDataset(Dataset):
+                 self._filter_overlong_prompts,
+                 desc="Filtering overlong prompts",
+                 num_proc=filter_overlong_prompts_workers,
++                load_from_cache_file=not disable_dataset_cache,
+             )
+ 
+     def _build_messages(self, example: dict[str, Any]) -> list[dict[str, Any]]:
+diff --git a/verl/workers/rollout/vllm_rollout_spmd.py b/verl/workers/rollout/vllm_rollout_spmd.py
+index 3b4338101050d0fa11531abfa4623e83c0b4a943..90400b59f193ee623e6c44a4df51691f05bb69c0 100644
+--- a/verl/workers/rollout/vllm_rollout_spmd.py
++++ b/verl/workers/rollout/vllm_rollout_spmd.py
+@@ -13,12 +13,15 @@
+ # limitations under the License.
+ 
+ import os
++import threading
+ from contextlib import contextmanager
++from functools import wraps
+ from typing import Any, Optional, Union
+ 
+ import numpy as np
+ import torch
+ import torch.distributed
++import vllm
+ from tensordict import TensorDict
+ from transformers import PreTrainedTokenizer, ProcessorMixin
+ from vllm import LLM, RequestOutput, SamplingParams
+@@ -31,6 +34,60 @@ from .base import BaseRollout
+ from .config import RolloutConfig
+ 
+ 
++def _install_vllm_0102_qwen25vl_text_config_patch() -> bool:
++    """Fix vLLM 0.10.2 passing the multimodal config to Qwen2Model.
++
++    ``Qwen2_5_VLForConditionalGeneration`` owns a nested text config in
++    transformers 4.56.  vLLM 0.10.2 discovers that config as
++    ``hf_text_config``, but its Qwen2.5-VL wrapper calls the inner
++    ``Qwen2ForCausalLM`` constructor while ``hf_config`` still points at the
++    outer multimodal config.  The first missing field is ``vocab_size`` and
++    later text-only fields would fail in the same way.
++
++    Patch only the affected inner-model call and restore the outer config
++    immediately afterwards.  Each Ray worker installs this once before
++    constructing its local LLM engine.
++    """
++
++    if vllm.__version__ != "0.10.2":
++        return False
++
++    from vllm.model_executor.models import qwen2_5_vl
++
++    if getattr(qwen2_5_vl, "_easyr1_nested_text_config_patch", False):
++        return True
++
++    original = qwen2_5_vl.init_vllm_registered_model
++    swap_lock = threading.Lock()
++
++    @wraps(original)
++    def init_vllm_registered_model_compat(*args: Any, **kwargs: Any) -> Any:
++        vllm_config = kwargs.get("vllm_config")
++        architectures = kwargs.get("architectures")
++        model_config = getattr(vllm_config, "model_config", None)
++        outer_config = getattr(model_config, "hf_config", None)
++        text_config = getattr(model_config, "hf_text_config", None)
++        affected = (
++            architectures == ["Qwen2ForCausalLM"]
++            and getattr(outer_config, "model_type", None) == "qwen2_5_vl"
++            and text_config is not None
++            and text_config is not outer_config
++        )
++        if not affected:
++            return original(*args, **kwargs)
++
++        with swap_lock:
++            model_config.hf_config = text_config
++            try:
++                return original(*args, **kwargs)
++            finally:
++                model_config.hf_config = outer_config
++
++    qwen2_5_vl.init_vllm_registered_model = init_vllm_registered_model_compat
++    qwen2_5_vl._easyr1_nested_text_config_patch = True
++    return True
++
++
+ def _repeat_interleave(value: Union[torch.Tensor, np.ndarray], repeats: int) -> Union[torch.Tensor, np.ndarray]:
+     # repeat the elements, supports both tensor and numpy array
+     if isinstance(value, torch.Tensor):
+@@ -103,6 +160,7 @@ class vLLMRollout(BaseRollout):
+             if config.limit_images:
+                 engine_kwargs["limit_mm_per_prompt"] = {"image": config.limit_images}
+ 
++        _install_vllm_0102_qwen25vl_text_config_patch()
+         self.inference_engine = LLM(
+             model=model_path,
+             skip_tokenizer_init=False,

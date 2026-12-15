@@ -1,0 +1,46 @@
+name: a3rp-rl
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12.0
+  - pip=26.0.1
+  - setuptools=79.0.1
+  - wheel=0.46.3
+  - pip:
+      - --index-url https://download.pytorch.org/whl/cu128
+      - --extra-index-url https://pypi.org/simple
+      - torch==2.8.0+cu128
+      - torchvision==0.23.0
+      - torchaudio==2.8.0
+      - transformers==4.56.2
+      - huggingface-hub==0.36.2
+      - vllm==0.10.2
+      - ray[default]==2.55.1
+      - datasets==4.8.5
+      - accelerate==1.13.0
+      - peft==0.19.1
+      - tensordict==0.12.2
+      - torchdata==0.11.0
+      - liger-kernel==0.8.0
+      - omegaconf==2.3.0
+      - codetiming==1.4.0
+      - pyarrow==24.0.0
+      - qwen-vl-utils==0.0.14
+      - pyyaml==6.0.3
+      - pandas==3.0.2
+      - pillow==12.2.0
+      - numpy==2.2.6
+      - scipy==1.17.1
+      - matplotlib==3.10.9
+      - opencv-python-headless==4.13.0.92
+      - packaging==26.0
+      - protobuf==6.33.6
+      - safetensors==0.7.0
+      - einops==0.8.2
+      - sentencepiece==0.2.1
+      - tiktoken==0.12.0
+      - ninja==1.13.0
+      - wandb==0.26.1
+      - pylatexenc==2.10
+      - six==1.17.0
+      - pycocotools==2.0.10
