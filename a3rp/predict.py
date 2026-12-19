@@ -50,7 +50,7 @@ def generate(model, processor, path, args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--model", default="zrone/A3RP-7B")
+    p.add_argument("--model", default="zrone/A3RP-7B-Extended")
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--image", type=Path)
     source.add_argument("--images", type=Path, help="Directory of diagrams")

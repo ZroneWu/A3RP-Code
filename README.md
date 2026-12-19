@@ -2,7 +2,6 @@
 
 <p align="center">
   <a href="https://arxiv.org/abs/2612.09038"><img src="https://img.shields.io/badge/arXiv-2612.09038-b31b1b?style=flat-square" alt="Paper"></a>
-  <a href="https://huggingface.co/zrone/A3RP-7B"><img src="https://img.shields.io/badge/🤗%20Model-A3RP--7B-ffcb05?style=flat-square" alt="A3RP-7B"></a>
   <a href="https://huggingface.co/zrone/A3RP-7B-Extended"><img src="https://img.shields.io/badge/🤗%20Model-A3RP--7B--Extended-ffcb05?style=flat-square" alt="A3RP-7B-Extended"></a>
   <a href="https://huggingface.co/datasets/zrone/A3RP"><img src="https://img.shields.io/badge/🤗%20Dataset-A³RP-ffcb05?style=flat-square" alt="Dataset"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-3f875d?style=flat-square" alt="MIT License"></a>
@@ -15,7 +14,7 @@
 This repository contains the official implementation of **A³RP (Arrow as Anchor Reaction Parsing)**.
 Given a chemical diagram, the model first locates and classifies the arrows. It then uses the predicted arrows to group molecules and text into reactants, conditions and products for each reaction.
 
-[Quick Start](#quick-start) · [Models and Data](#models-and-data) · [Evaluation](#evaluation) · [Training](#training) · [Synthetic Data Generation](#synthetic-data-generation) · [Citation](#citation)
+[Quick Start](#quick-start) · [Model and Data](#model-and-data) · [Evaluation](#evaluation) · [Training](#training) · [Synthetic Data Generation](#synthetic-data-generation) · [Citation](#citation)
 
 ## Quick Start
 
@@ -28,7 +27,7 @@ conda env create -f environments/eval.conda.yml
 conda activate a3rp-eval
 ```
 
-Parse a diagram with either Hugging Face model ID or a local checkpoint directory.
+Parse a diagram with A3RP-7B-Extended. To load a local checkpoint, pass its directory to `--model`.
 
 ```bash
 python -m a3rp.predict --model zrone/A3RP-7B-Extended --image diagram.png --output raw.json
@@ -37,14 +36,9 @@ python -m a3rp.convert --input raw.json --output predictions.json
 
 `raw.json` stores the generated text and the input dimensions for each image. `predictions.json` contains separate `arrows` and `reactions` lists. Prediction boxes are normalized `[x1, y1, x2, y2]` coordinates. Multiply them by the original image width and height to draw them on the input diagram.
 
-## Models and Data
+## Model and Data
 
-Both checkpoints use [Qwen2.5-VL-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct) and synthetic domain adaptation. The Extended checkpoint includes additional real diagrams from RobustRDP.
-
-| Checkpoint | Real training diagrams |
-| --- | --- |
-| [zrone/A3RP-7B](https://huggingface.co/zrone/A3RP-7B) | RxnScribe |
-| [zrone/A3RP-7B-Extended](https://huggingface.co/zrone/A3RP-7B-Extended) | RxnScribe + RobustRDP |
+[A3RP-7B-Extended](https://huggingface.co/zrone/A3RP-7B-Extended) is based on [Qwen2.5-VL-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct). We first adapt the model to synthetic diagrams, then train it on real diagrams from RxnScribe and RobustRDP.
 
 The [A³RP dataset on Hugging Face](https://huggingface.co/datasets/zrone/A3RP/tree/main) is organized by source and split.
 
@@ -64,7 +58,7 @@ Download the RxnScribe test split, run inference and score the predictions.
 ```bash
 python -m a3rp.download test
 split=data/rxnscribe/test
-python -m a3rp.predict --model zrone/A3RP-7B --images "$split/images" \
+python -m a3rp.predict --model zrone/A3RP-7B-Extended --images "$split/images" \
     --max-pixels 1000000 --max-new-tokens 1800 --temperature 0 --output raw.json
 python -m a3rp.convert --input raw.json --output predictions.json
 python -m a3rp.evaluate --annotations "$split/annotations.json" \
